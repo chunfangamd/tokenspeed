@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import cdna4_async_copy, gl, gluon, triton
+from tokenspeed_kernel_amd.ops.gfx950.moe.fp16._grid import n16k32_offsets
 
 
 @gluon.jit
@@ -95,6 +96,7 @@ def gluon_bf16_moe_stage2_kernel(
     # Per-channel FP8 weights and per-row FP8 activations: widen raw codes,
     # apply both scales after the dot, and leave route weighting to the combine.
     CHANNEL_FP8: gl.constexpr,
+    PACKED_N16K32: gl.constexpr = False,
 ):
     pid = gl.program_id(axis=0)
     num_pid_n = gl.cdiv(N, BLOCK_N)
@@ -167,6 +169,9 @@ def gluon_bf16_moe_stage2_kernel(
     acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfma_layout)
     A_K_STEP = BLOCK_K * stride_ak
     B_K_STEP = BLOCK_K * stride_bk
+    if PACKED_N16K32:
+        b_off = n16k32_offsets(offs_bk, offs_bn, K).to(gl.int32)
+        B_K_STEP = (BLOCK_K // 32) * 512
 
     # ---- Single-buffered K-loop (short K; memory-bound epilogue) -------
     num_k = gl.cdiv(K, BLOCK_K)
@@ -323,6 +328,7 @@ def invoke_stage2(
     atomic: bool | None = None,
     expert_parallel: bool = False,
     w2_scale: torch.Tensor | None = None,
+    packed_n16k32: bool = False,
 ):
     """Launch bf16 MoE stage 2 (down GEMM + routed weight) then reduce over topk.
 
@@ -347,7 +353,9 @@ def invoke_stage2(
     assert out.shape == (num_tokens, D)
 
     if atomic is None:
-        atomic = num_tokens <= 1
+        atomic = num_tokens <= 1 and not packed_n16k32
+    if packed_n16k32:
+        assert weight_fp8 and not atomic and BLOCK_K % 32 == 0 and BLOCK_N % 16 == 0
     if atomic:
         from tokenspeed_kernel_amd.ops.gfx950.moe.fp16.stage2_decode_kernel import (
             invoke_stage2_decode,
@@ -419,6 +427,7 @@ def invoke_stage2(
         NUM_WARPS=num_warps,
         WEIGHT_FP8=weight_fp8,
         CHANNEL_FP8=False,
+        PACKED_N16K32=packed_n16k32,
         num_warps=num_warps,
     )
 

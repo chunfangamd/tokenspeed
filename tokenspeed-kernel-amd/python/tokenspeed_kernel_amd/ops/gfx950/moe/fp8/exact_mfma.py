@@ -53,6 +53,7 @@ def gluon_fp8_block_exact_mfma_moe(
     topk_weights: torch.Tensor,
     expert_start: int = 0,
     expert_parallel: bool = False,
+    packed_n16k32: bool = False,
 ) -> torch.Tensor:
     """Apply block-FP8 experts with BF16-rounded weights and BF16 MFMA.
 
@@ -69,6 +70,8 @@ def gluon_fp8_block_exact_mfma_moe(
         topk_weights: Route weights ``[tokens, top_k]``.
         expert_start: First global expert ID owned by this rank.
         expert_parallel: Whether routes span experts on multiple ranks.
+        packed_n16k32: Whether ``w13`` and ``w2`` are packed into N16/K32
+            tiles (``weight_preprocess.pack_fp8_weight_n16k32``).
 
     Returns:
         Finalized BF16 states ``[tokens, hidden]``.
@@ -125,6 +128,7 @@ def gluon_fp8_block_exact_mfma_moe(
         group_size_m=4 if block_m == 16 else 8,
         split_k=1,
         w1_scale=w13_scale,
+        packed_n16k32=packed_n16k32,
     )
     output_factory = torch.zeros if expert_parallel else torch.empty
     output = output_factory(
@@ -144,6 +148,7 @@ def gluon_fp8_block_exact_mfma_moe(
         BLOCK_K=128 if block_m == 16 else 64,
         expert_parallel=expert_parallel,
         w2_scale=w2_scale,
+        packed_n16k32=packed_n16k32,
     )
     return output
 

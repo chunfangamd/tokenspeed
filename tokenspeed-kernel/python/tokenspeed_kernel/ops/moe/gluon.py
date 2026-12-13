@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 
@@ -983,12 +984,25 @@ def _validate_fp8_moe(
             f"expected {expected_s13} and {expected_s2}, got "
             f"{tuple(s13.shape)} and {tuple(s2.shape)}"
         )
-    if hidden_size % 512 or intermediate_size % 512:
-        raise ValueError("hidden and intermediate sizes must be multiples of 512")
+    if hidden_size % _FP8_BLOCK or intermediate_size % _FP8_BLOCK:
+        raise ValueError(
+            f"hidden and intermediate sizes must be multiples of {_FP8_BLOCK}"
+        )
     swiglu_limit = getattr(swiglu_arg, "limit", None)
     if swiglu_limit is not None and swiglu_limit <= 0:
         raise ValueError("Gluon block-FP8 MoE requires a positive SwiGLU limit")
+    if swiglu_limit is not None and not _warp_decode_aligned(hidden_size, intermediate_size):
+        raise ValueError(
+            "Gluon block-FP8 MoE applies a SwiGLU limit only to 512-aligned experts"
+        )
     return topk_weights, topk_ids, swiglu_limit
+
+
+def _warp_decode_aligned(hidden_size: int, intermediate_size: int) -> bool:
+    """Whether the warp-decode GEMV (and the BF16 prefill copies) take these
+    experts: both sizes multiples of 512. Other experts run every batch on
+    exact MFMA from the compact weights."""
+    return hidden_size % 512 == 0 and intermediate_size % 512 == 0
 
 
 if platform.is_amd:
@@ -1003,6 +1017,10 @@ if platform.is_amd:
         launch_gluon_fp8_packed_moe_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.weight_preprocess import (
+        _copy_packed_fp8_shard,
+        pack_fp8_weight_n16k32,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.weight_preprocess import (
         preprocess_gluon_fp8_packed_gfx950_moe_weights as gluon_fp8_packed_moe_weights,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.moe.fp8 import (
@@ -1010,13 +1028,27 @@ if platform.is_amd:
     )
 
     def gluon_fp8_moe_weights(plan: dict, w: torch.nn.Module) -> None:
-        """Retain compact experts for decode and materialize BF16 prefill copies.
+        """Retain compact experts for decode and, for 512-aligned experts,
+        materialize BF16 prefill copies. Other experts, which every batch
+        reads through exact MFMA, are packed in place into N16/K32 tiles
+        (``w.fp8_n16k32``), as are the checkpoint shards loaded into them
+        later.
 
         Args:
             plan: MoE execution plan; unused beyond the preprocessor contract.
             w: Module containing block-scaled FP8 expert weights and inverse scales.
         """
         del plan
+        if not _warp_decode_aligned(w.w13_weight.shape[2], w.w13_weight.shape[1] // 2):
+            with torch.no_grad():
+                w.w13_weight.copy_(pack_fp8_weight_n16k32(w.w13_weight))
+                w.w2_weight.copy_(pack_fp8_weight_n16k32(w.w2_weight))
+            for weight in (w.w13_weight, w.w2_weight):
+                weight.weight_loader = partial(
+                    weight.weight_loader, weight_copy=_copy_packed_fp8_shard
+                )
+            w.fp8_n16k32 = True
+            return
         w.w13_weight_prefill_bf16 = gluon_fp8_block_dequantize(
             w.w13_weight, w.w13_weight_scale_inv
         )
@@ -1044,7 +1076,7 @@ if platform.is_amd:
             "supports_ep": frozenset({False, True}),
             "supports_all_to_all_ep": frozenset({False}),
             "ep_size": frozenset({1, 4}),
-            "ispp_alignment": frozenset({512}),
+            "ispp_alignment": frozenset({_FP8_BLOCK}),
             "internal_activation_dtype": frozenset({"input"}),
             "fp8_scale_block_shape": frozenset({(_FP8_BLOCK, _FP8_BLOCK)}),
             "supports_bias": frozenset({False}),
@@ -1065,9 +1097,10 @@ if platform.is_amd:
     ) -> torch.Tensor:
         """Apply block-E4M3 experts with gfx950 decode and prefill kernels.
 
-        Compact FP8 warp GEMVs handle batches through 32 tokens. Medium batches
-        dequantize compact weights into LDS for exact BF16 MFMA; large prefill
-        batches use materialized BF16 expert copies.
+        For 512-aligned experts, compact FP8 warp GEMVs handle batches through
+        32 tokens, medium batches dequantize compact weights into LDS for
+        exact BF16 MFMA, and large prefill batches use materialized BF16 expert
+        copies. Other 128-aligned experts run every batch on exact MFMA.
 
         Args:
             plan: MoE execution plan selecting SiLU/SwiGLU activation.
@@ -1089,7 +1122,23 @@ if platform.is_amd:
         )
         if x.shape[0] == 0:
             return torch.empty_like(x)
-        if x.shape[0] <= _DIRECT_DECODE_MAX_TOKENS:
+        aligned = _warp_decode_aligned(x.shape[1], w.w13_weight.shape[1] // 2)
+        if not aligned and x.shape[0] == 1:
+            # Exact MFMA's one-token stage 2 takes BF16 experts only: run the
+            # token as two rows and keep the first.
+            return gluon_fp8_block_precomputed_moe_apply(
+                plan,
+                x.expand(2, -1).contiguous(),
+                w,
+                router_logits,
+                topk_weights=validated_weights.expand(2, -1).contiguous(),
+                topk_ids=validated_ids.expand(2, -1).contiguous(),
+                num_tokens_global=num_tokens_global,
+                max_num_tokens_per_gpu=max_num_tokens_per_gpu,
+                do_finalize=do_finalize,
+                enable_pdl=enable_pdl,
+            )[:1]
+        if aligned and x.shape[0] <= _DIRECT_DECODE_MAX_TOKENS:
             num_local_experts = int(
                 getattr(w, "num_local_experts", w.w13_weight.shape[0])
             )
@@ -1107,7 +1156,9 @@ if platform.is_amd:
                 int(getattr(w, "ep_size", 1)) > 1,
                 packed_weights=False,
             )
-        if x.shape[0] <= _EXACT_MFMA_MAX_TOKENS:
+        if x.shape[0] <= _EXACT_MFMA_MAX_TOKENS or not hasattr(
+            w, "w13_weight_prefill_bf16"
+        ):
             num_local_experts = int(
                 getattr(w, "num_local_experts", w.w13_weight.shape[0])
             )
@@ -1121,6 +1172,7 @@ if platform.is_amd:
                 validated_weights,
                 int(getattr(w, "ep_rank", 0)) * num_local_experts,
                 int(getattr(w, "ep_size", 1)) > 1,
+                packed_n16k32=bool(getattr(w, "fp8_n16k32", False)),
             )
 
         prefill_weights = SimpleNamespace(
