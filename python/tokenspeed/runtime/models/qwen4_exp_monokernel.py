@@ -70,6 +70,7 @@ an ordinary one-row decode launch, which reads the other rows from the caches.
 from __future__ import annotations
 
 import logging
+import os
 
 import torch
 from tokenspeed_kernel.ops.gemm import MXFP4_LINEAR_MFMA_LAYOUT
@@ -105,8 +106,15 @@ logger = logging.getLogger(__name__)
 
 # Decode steps of up to this many token rows take the monokernels. The rows
 # are the requests, or a speculative verify's requests times their tokens.
-# Larger batches keep the regular path.
-MAX_ROWS = 8
+# Larger batches keep the regular path. TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS
+# lowers it (1-8): the monokernel loads each row's experts on its own, so
+# past one request's verify rows the regular path's grouped experts can be
+# faster.
+MAX_ROWS = int(os.environ.get("TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS", "8"))
+if not 1 <= MAX_ROWS <= 8:
+    raise ValueError(
+        f"TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS must be 1-8, got {MAX_ROWS}"
+    )
 
 
 class Qwen4ExpMonokernelState(MonokernelState):
