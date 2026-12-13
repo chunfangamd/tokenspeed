@@ -245,7 +245,7 @@ NOT_BF16_PLE = "the PLE kv_proj is not BF16"
 NOT_MXFP4 = "the shared expert is not MXFP4 in one layout"
 NOT_BF16_SHARED = "the shared expert is not BF16"
 NOT_SUPPORTED_EXPERTS = (
-    "the routed experts run neither the W4A4 MXFP4 nor the BF16 kernel"
+    "the routed experts run none of the W4A4 MXFP4, BF16 and block-FP8 kernels"
 )
 NOT_SPLIT_IN_PROJ = "split in_proj_qkvz / in_proj_ba"
 NOT_PLE_TABLE = (
@@ -255,12 +255,15 @@ NO_INDEXER = "no QSA indexer"
 NO_OUTPUT_GATE = "no attention output gate"
 NOT_ROTARY = "a rotary cache that is not FP32 with 64 dims"
 # The routed experts' kernels whose weights the monokernel reads in place,
-# and the expert format (the kernel's ``layer.EXPERTS``) of each: the W4A4
-# kernel's N16 banks, or the unquantized BF16 weights (the Quark
-# checkpoint's MTP draft layer).
+# and the expert format of each: the W4A4 kernel's N16 banks, the
+# unquantized BF16 weights (the Quark checkpoint's MTP draft layer), or the
+# E4M3 weights with FP32 inverse scales per 128 x 128 block (Qwen's FP8
+# checkpoint).
 EXPERT_KERNELS = {
     "gluon_mxfp4_a4w4_moe_apply_gfx950": "mxfp4",
     "gluon_bf16_precomputed_moe_apply": "bf16",
+    "triton_fp8_block_precomputed_moe_apply": "fp8",
+    "gluon_fp8_block_precomputed_moe_apply": "fp8",
 }
 
 
@@ -303,12 +306,18 @@ def _moe_tensors(mlp) -> tuple[dict, bool]:
         "shared_gate_w": mlp.shared_expert_gate.weight.data,
         "experts": fmt,
     }
-    if fmt == "bf16":
+    if fmt in ("bf16", "fp8"):
         dense = _bf16_all((mlp.shared_expert.gate_up_proj, mlp.shared_expert.down_proj))
         if dense is None:
             raise NoMonokernel(NOT_BF16_SHARED)
         tensors["w13"] = experts.w13_weight.data
         tensors["w2"] = experts.w2_weight.data
+        if fmt == "fp8":
+            tensors["s13"] = experts.w13_weight_scale_inv.data
+            tensors["s2"] = experts.w2_weight_scale_inv.data
+            # The Gluon FP8 path packs experts it runs on exact MFMA into
+            # N16/K32 tiles in place; the kernel reads them so.
+            tensors["n16k32"] = bool(getattr(experts, "fp8_n16k32", False))
         tensors["shared_gu"], tensors["shared_dn"] = dense
         return tensors, False
     (gate_up, down), tiled = _shared_expert(mlp)
@@ -423,7 +432,8 @@ class DeltaMonokernelLayer(_Qwen4ExpMonokernelLayer):
         * one fused ``in_proj_qkvzba``,
         * BF16 or per-channel FP8 GDN projections (the Quark W4A4 checkpoint
           and its AttnFP8 variant), a BF16 PLE ``kv_proj``, and a shared
-          expert in the routed experts' format.
+          expert in the routed experts' format (BF16 beside block-FP8
+          routed experts).
         """
         del final_mixer  # Always None: FOLDS_FINAL_MIXER is False.
         attn, mlp, ple = self.linear_attn, self.mlp, self.ple
@@ -571,7 +581,7 @@ class QSAMonokernelLayer(_Qwen4ExpMonokernelLayer):
           Quark W4A4 checkpoint and its AttnFP8 variant; ``qkv_proj`` and
           ``index_qk_proj`` in one format), and a shared expert in the routed
           experts' format (MXFP4 for the target's layers; BF16 or MXFP4 for
-          the MTP draft layer).
+          the MTP draft layer; BF16 beside block-FP8 routed experts).
         """
         mlp, indexer = self.mlp, self.indexer
         reasons = _common_reasons(self)

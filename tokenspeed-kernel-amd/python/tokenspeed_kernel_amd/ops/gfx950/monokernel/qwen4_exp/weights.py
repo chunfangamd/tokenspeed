@@ -211,14 +211,23 @@ def pack_moe(
 
 @dataclass(frozen=True)
 class MoeBf16Weights:
-    """A layer's MoE block with BF16 experts, read in place (``moe_bf16.py``)."""
+    """A layer's MoE block with BF16 experts, or block-scaled FP8 routed
+    experts beside a BF16 shared expert, read in place (``moe_bf16.py``)."""
 
     router_w: torch.Tensor  # BF16 [EXPERTS, HIDDEN]
     shared_gate_w: torch.Tensor  # BF16 [HIDDEN]
-    w13: torch.Tensor  # BF16 [EXPERTS, 2 INTER, HIDDEN]: gate rows, then up
-    w2: torch.Tensor  # BF16 [EXPERTS, HIDDEN, INTER]
+    # BF16 or E4M3 [EXPERTS, 2 INTER, HIDDEN]: gate rows, then up
+    w13: torch.Tensor
+    w2: torch.Tensor  # BF16 or E4M3 [EXPERTS, HIDDEN, INTER]
     shared_gu: torch.Tensor  # BF16 [2 INTER, HIDDEN]: gate rows, then up
     shared_dn: torch.Tensor  # BF16 [HIDDEN, INTER]
+    # FP32 inverse scales of E4M3 w13 [EXPERTS, 2 INTER / 128, HIDDEN / 128]
+    # and w2 [EXPERTS, HIDDEN / 128, INTER / 128]; None for BF16 experts.
+    s13: torch.Tensor | None = None
+    s2: torch.Tensor | None = None
+    # Whether the E4M3 w13 / w2 are packed into N16/K32 tiles
+    # (``fp8.weight_preprocess.pack_fp8_weight_n16k32``), not row-major.
+    fp8_n16k32: bool = False
 
     def kernel_args(self) -> tuple:
         """The kernel operand of ``moe_bf16.Weights``."""
@@ -229,6 +238,8 @@ class MoeBf16Weights:
             self.w2,
             self.shared_gu,
             self.shared_dn,
+            self.s13,
+            self.s2,
         )
 
 
@@ -282,6 +293,81 @@ def pack_moe_bf16(
         w2=w2,
         shared_gu=shared_gu,
         shared_dn=shared_dn,
+    )
+
+
+def pack_moe_fp8(
+    *,
+    router_w: torch.Tensor,
+    shared_gate_w: torch.Tensor,
+    w13: torch.Tensor,
+    s13: torch.Tensor,
+    w2: torch.Tensor,
+    s2: torch.Tensor,
+    shared_gu: torch.Tensor,
+    shared_dn: torch.Tensor,
+    n16k32: bool = False,
+) -> MoeBf16Weights:
+    """Pack a layer's MoE block whose routed experts are block-scaled FP8
+    (TokenSpeed's ``triton_fp8_block_precomputed_moe_apply`` weights) and
+    whose shared expert is BF16. The kernel reads the expert weights and
+    scales in place.
+
+    Args:
+        router_w, shared_gate_w, shared_gu, shared_dn: As in
+            :func:`pack_moe_bf16`.
+        w13, w2: The routed experts' E4M3 ``w13_weight`` ``[EXPERTS, 2 INTER,
+            HIDDEN]`` (gate rows, then up rows) and ``w2_weight``
+            ``[EXPERTS, HIDDEN, INTER]``.
+        s13, s2: Their FP32 inverse scales per 128 x 128 block,
+            ``w13_weight_scale_inv`` ``[EXPERTS, 2 INTER / 128, HIDDEN /
+            128]`` and ``w2_weight_scale_inv`` ``[EXPERTS, HIDDEN / 128,
+            INTER / 128]``.
+        n16k32: Whether ``w13`` and ``w2`` are packed into N16/K32 tiles
+            (TokenSpeed's Gluon FP8 path packs experts it runs on exact MFMA),
+            rather than row-major. The scales are not packed.
+
+    Raises:
+        ValueError: A tensor has an unexpected shape, dtype or layout.
+    """
+    hidden, inter, experts = int(moe.HIDDEN), int(moe.INTER), int(moe.EXPERTS)
+    block = int(moe_bf16.SCALE_BLOCK)
+    if hidden % block or inter % block:
+        raise ValueError(f"HIDDEN and INTER must be multiples of {block}")
+    expected = {
+        "router_w": (router_w, (experts, hidden)),
+        "shared_gate_w": (shared_gate_w.reshape(-1), (hidden,)),
+        "w13": (w13, (experts, 2 * inter, hidden)),
+        "s13": (s13, (experts, 2 * inter // block, hidden // block)),
+        "w2": (w2, (experts, hidden, inter)),
+        "s2": (s2, (experts, hidden // block, inter // block)),
+        "shared_gu": (shared_gu, (2 * inter, hidden)),
+        "shared_dn": (shared_dn, (hidden, inter)),
+    }
+    _check_shapes(expected)
+    for name, dtype in (
+        ("w13", torch.float8_e4m3fn),
+        ("w2", torch.float8_e4m3fn),
+        ("s13", torch.float32),
+        ("s2", torch.float32),
+        ("shared_gu", torch.bfloat16),
+        ("shared_dn", torch.bfloat16),
+    ):
+        t = expected[name][0]
+        if t.dtype != dtype or not t.is_contiguous():
+            raise ValueError(f"{name} must be contiguous {dtype}, got {t.dtype}")
+    if int(moe_bf16.INTER) != inter:
+        raise ValueError("moe_bf16 and moe disagree on INTER")
+    return MoeBf16Weights(
+        router_w=router_w.to(torch.bfloat16).contiguous(),
+        shared_gate_w=shared_gate_w.reshape(-1).to(torch.bfloat16).contiguous(),
+        w13=w13,
+        w2=w2,
+        shared_gu=shared_gu,
+        shared_dn=shared_dn,
+        s13=s13,
+        s2=s2,
+        fp8_n16k32=bool(n16k32),
     )
 
 
@@ -656,6 +742,7 @@ __all__ = [
     "pack_mixer",
     "pack_moe",
     "pack_moe_bf16",
+    "pack_moe_fp8",
     "pack_ple",
     "pack_qsa_layer",
 ]
