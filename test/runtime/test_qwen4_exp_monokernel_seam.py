@@ -70,12 +70,14 @@ from tokenspeed.runtime.models.qwen4_exp import (  # noqa: E402
 )
 from tokenspeed.runtime.models.qwen4_exp_monokernel import (  # noqa: E402
     ATTENTION_TP,
+    MAX_ROWS,
     NOT_BF16_SHARED,
     NOT_MXFP4,
     DeltaMonokernelLayer,
     QSAMonokernelLayer,
     Qwen4ExpMonokernelState,
     _dense_all,
+    _max_rows,
     _moe_tensors,
     enable_decode_monokernels,
     forward_chain,
@@ -547,3 +549,51 @@ def test_packing_refuses_block_fp8_experts_with_a_quantized_shared_expert() -> N
     )
     with pytest.raises(NoMonokernel, match=NOT_BF16_SHARED):
         _moe_tensors(mlp)
+
+
+def test_the_row_cap_reads_a_strict_integer(monkeypatch) -> None:
+    """TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS lowers the rows from
+    MAX_ROWS; anything but an integer 1-8 fails instead of falling back."""
+    monkeypatch.delenv("TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS", raising=False)
+    assert _max_rows() == MAX_ROWS == 8
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS", "4")
+    assert _max_rows() == 4
+    for value in ("0", "9", "four", "4.5", "-1"):
+        monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS", value)
+        with pytest.raises(ValueError, match="integer 1-8"):
+            _max_rows()
+
+
+def test_the_row_cap_gates_the_launches_and_sizes_the_state() -> None:
+    """With a cap of 4, one request's 4-row verify chain and draft steps of
+    up to 4 requests take the kernels, two requests' 8-row verify keeps the
+    regular path, and the state's constants hold 4 rows. A layer before
+    packing (no state) keeps MAX_ROWS."""
+    backend = _DraftBackend()
+    one = AcceptedPrefixPublisher(backend, torch.tensor([7]))
+    two = AcceptedPrefixPublisher(backend, torch.tensor([7, 9]))
+    state = Qwen4ExpMonokernelState(
+        torch.device("cpu"), scratch_pairs=1, layers=1, max_rows=4
+    )
+    layer = _MonokernelLayer()
+    layer.monokernel_state = state
+    assert layer.launch_chain(4, _decode_ctx(1, 4, one)) == 4
+    assert layer.launch_chain(4, _decode_ctx(4, 4, None)) == 1
+    assert layer.launch_chain(8, _decode_ctx(2, 8, two)) is None
+    assert layer.launch_chain(5, _decode_ctx(5, 5, None)) is None
+    assert state._no_page.shape == (4,)
+    assert max(bs * chain for bs, chain in state._scratch_rows) == 4
+    layer.monokernel_state = None
+    assert layer.launch_chain(8, _decode_ctx(2, 8, two)) == 4
+
+
+def test_enabling_the_monokernels_reads_the_row_cap(monkeypatch) -> None:
+    """The cap is read when the monokernels are enabled, not at import: a
+    malformed value fails there, and a valid one reaches the shared state."""
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS", "nine")
+    with pytest.raises(ValueError, match="integer 1-8"):
+        enable_decode_monokernels(_Backbone([_PackingDelta(0), _PackingQSA(1)]))
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS", "4")
+    model = _Backbone([_PackingDelta(0), _PackingQSA(1)])
+    enable_decode_monokernels(model)
+    assert model.monokernel_state.max_rows == 4
