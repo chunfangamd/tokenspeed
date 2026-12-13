@@ -1,0 +1,90 @@
+From b86437724150269f50ad599dea63b939a62ec484 Mon Sep 17 00:00:00 2001
+From: Chun Fang <chun.fang@amd.com>
+Date: Sun, 13 Dec 2026 00:14:26 +0000
+Subject: [PATCH] Qwen3.8 FP8 TokenSpeed AgentX: decode monokernel with patched
+ wheels (repro, do not merge)
+
+Points the FP8 recipe's tokenspeed, tokenspeed-kernel and tokenspeed-kernel-amd
+wheels at the qwen38-fp8-monokernel-mk4 release: TokenSpeed nightly 20261130
+with FP8 experts in the gfx950 Gluon MoE and the Qwen4-Exp decode monokernel.
+Concurrency 1, 2, 4 and 8 serve with the decode monokernel at batch caps 2, 4,
+4 and 16; TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS=4 keeps two or more
+requests' verify rows on the regular path.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ .../mi355x-fp8/agentx/agg-variants.yaml       | 26 ++++++++++++-------
+ 1 file changed, 16 insertions(+), 10 deletions(-)
+
+diff --git a/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/qwen3.8next/tokenspeed/mi355x-fp8/agentx/agg-variants.yaml b/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/qwen3.8next/tokenspeed/mi355x-fp8/agentx/agg-variants.yaml
+index cc6ae0dd7..f543dcef9 100644
+--- a/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/qwen3.8next/tokenspeed/mi355x-fp8/agentx/agg-variants.yaml
++++ b/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/qwen3.8next/tokenspeed/mi355x-fp8/agentx/agg-variants.yaml
+@@ -39,9 +39,9 @@ base:
+   engine: tokenspeed
+   setup_script: tokenspeed-nightly-rocm.sh
+   environment:
+-    TOKENSPEED_WHEEL_URL: https://github.com/lightseekorg/whl/releases/download/tokenspeed-nightly-v0.1.1.post20261130/tokenspeed-0.1.1.post20261130-py3-none-any.whl#sha256=9fd34dccba412f3fd249e15d22279f455871f9c19b7f419e05032efe9db713e7
+-    TOKENSPEED_KERNEL_WHEEL_URL: https://github.com/lightseekorg/whl/releases/download/tokenspeed-kernel-nightly-v0.1.5.post20261130-rocm72/tokenspeed_kernel-0.1.5.post20261130-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=baa0f6ab5718b660062f8295f7d15923c87c9bbb0ca359c30640067c61943a16
+-    TOKENSPEED_KERNEL_AMD_WHEEL_URL: https://github.com/lightseekorg/whl/releases/download/tokenspeed-kernel-amd-nightly-v0.1.4.post20261130/tokenspeed_kernel_amd-0.1.4.post20261130-py3-none-any.whl#sha256=88f6adfafcff8982a5b98202d9c3914cd3c36a4ee1b6378a31d48fdfd23c257f
++    TOKENSPEED_WHEEL_URL: https://github.com/chunfangamd/tokenspeed/releases/download/qwen38-fp8-monokernel-mk4/tokenspeed-0.1.1.post20261130%2Bmk4-py3-none-any.whl#sha256=26c3a519698b06c3c3eafd1e5b1082d25566435fad5a6142128ee9072ca17dd2
++    TOKENSPEED_KERNEL_WHEEL_URL: https://github.com/chunfangamd/tokenspeed/releases/download/qwen38-fp8-monokernel-mk4/tokenspeed_kernel-0.1.5.post20261130%2Bmk4-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=ca41c16d834c2187034eccd2bf911f15e0b5fa2676a3992380209d495090d8d6
++    TOKENSPEED_KERNEL_AMD_WHEEL_URL: https://github.com/chunfangamd/tokenspeed/releases/download/qwen38-fp8-monokernel-mk4/tokenspeed_kernel_amd-0.1.4.post20261130%2Bmk4-py3-none-any.whl#sha256=82bd8bbaf22109618908d20f18ae1e6b82aad1572bb7cf8754fb8f7b9d7a7b7e
+     TOKENSPEED_ENGINE_WHEEL_URL: https://github.com/lightseekorg/whl/releases/download/tokenspeed-engine-v0.1.1.post20261130/tokenspeed_engine-0.1.1.post20261130-cp312-abi3-manylinux_2_28_x86_64.whl#sha256=d92c2bbd89b7536afaae7c3ec6ab9b659a1ddfdbd76ef111962444a5a79a7c36
+     TOKENSPEED_SCHEDULER_VERSION: 0.1.58
+   roles:
+@@ -52,6 +52,9 @@ base:
+         TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH: auto
+         # A 2 GB score budget keeps QSA prefill top-k on the single-pass logits path.
+         TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB: '2048'
++        # Decode monokernel for one request's MTP verify (4 rows) and draft
++        # steps; two or more requests' verify runs the regular path.
++        TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS: '4'
+       args:
+         served-model-name: Qwen/Qwen3.8-Flash-Next-FP8
+         revision: 7fb48d708ca6cd8eeed8f4db0433be18af96984f
+@@ -98,8 +101,9 @@ override_tp1_c1:
+   roles:
+     agg:
+       args:
+-        max-num-seqs: 1
+-        max-cudagraph-capture-size: 1
++        decode-monokernel: true
++        max-num-seqs: 2
++        max-cudagraph-capture-size: 2
+   benchmark:
+     env:
+       CONC: '1'
+@@ -108,8 +112,9 @@ override_tp1_c2:
+   roles:
+     agg:
+       args:
+-        max-num-seqs: 2
+-        max-cudagraph-capture-size: 2
++        decode-monokernel: true
++        max-num-seqs: 4
++        max-cudagraph-capture-size: 4
+   benchmark:
+     env:
+       CONC: '2'
+@@ -118,6 +123,7 @@ override_tp1_c4:
+   roles:
+     agg:
+       args:
++        decode-monokernel: true
+         max-num-seqs: 4
+         max-cudagraph-capture-size: 4
+   benchmark:
+@@ -128,9 +134,9 @@ override_tp1_c8:
+   roles:
+     agg:
+       args:
+-        # Running cap below concurrency: the other sessions wait for their first token.
+-        max-num-seqs: 2
+-        max-cudagraph-capture-size: 2
++        decode-monokernel: true
++        max-num-seqs: 16
++        max-cudagraph-capture-size: 16
+   benchmark:
+     env:
+       CONC: '8'

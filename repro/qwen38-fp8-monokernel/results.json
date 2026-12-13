@@ -1,0 +1,137 @@
+{
+  "benchmark": {
+    "suite": "InferenceX AgentX (agentic coding), config qwen3.8next-fp8-mi355x-tokenspeed-agentic-mtp",
+    "dataset": "semianalysisai/cc-traces-weka-062126-256k",
+    "model": "Qwen/Qwen3.8-Flash-Next-FP8 @ 7fb48d708ca6cd8eeed8f4db0433be18af96984f",
+    "hardware": "1x AMD Instinct MI355X, TP1, MTP (3 draft tokens), FP8 KV cache, 200 GB DRAM KV offload",
+    "interactivity": "1 / P90 full-response inter-token latency",
+    "throughput": "total (input + output) token throughput per GPU"
+  },
+  "tokenspeed": {
+    "build": "TokenSpeed nightly 20261130 + branch qwen38-fp8-monokernel-20261130 (wheels +mk4)",
+    "image": "lightseekorg/tokenspeed-runner-amd:rocm7.2.4-pytorch-2.14.0-gfx950@sha256:25949b7a6306e9fbc0165091cc67d9bded9965ed1d664b55f9966e7df0b05e51",
+    "env": {
+      "TOKENSPEED_QWEN4_EXP_MONOKERNEL_MAX_ROWS": "4"
+    },
+    "points": [
+      {
+        "conc": 1,
+        "max_num_seqs": 2,
+        "decode_monokernel": true,
+        "p90_interactivity_tok_s_user": 230.95,
+        "tput_per_gpu_tok_s": 14787.0,
+        "ttft_mean_s": 0.331,
+        "ttft_p90_s": 0.653,
+        "itl_p50_ms": 3.64,
+        "requests_successful": 584,
+        "profile_seconds": 3610
+      },
+      {
+        "conc": 2,
+        "max_num_seqs": 4,
+        "decode_monokernel": true,
+        "p90_interactivity_tok_s_user": 217.86,
+        "tput_per_gpu_tok_s": 17968.6,
+        "ttft_mean_s": 0.247,
+        "ttft_p90_s": 0.554,
+        "itl_p50_ms": 3.7,
+        "requests_successful": 636,
+        "profile_seconds": 3597
+      },
+      {
+        "conc": 4,
+        "max_num_seqs": 4,
+        "decode_monokernel": true,
+        "p90_interactivity_tok_s_user": 173.61,
+        "tput_per_gpu_tok_s": 23117.4,
+        "ttft_mean_s": 0.365,
+        "ttft_p90_s": 0.718,
+        "itl_p50_ms": 4.27,
+        "requests_successful": 942,
+        "profile_seconds": 3603
+      },
+      {
+        "conc": 8,
+        "max_num_seqs": 16,
+        "decode_monokernel": true,
+        "p90_interactivity_tok_s_user": 137.74,
+        "tput_per_gpu_tok_s": 39330.2,
+        "ttft_mean_s": 0.236,
+        "ttft_p90_s": 0.469,
+        "itl_p50_ms": 5.63,
+        "requests_successful": 1449,
+        "profile_seconds": 3603
+      }
+    ]
+  },
+  "sglang": {
+    "source": "https://inferencex.semianalysis.com/api/unofficial-run?runId=47747832097",
+    "run": "https://github.com/SemiAnalysisAI/InferenceX/actions/runs/47747832097/attempts/2",
+    "points": [
+      {
+        "conc": 1,
+        "p90_interactivity_tok_s_user": 211.42,
+        "tput_per_gpu_tok_s": 13583.4,
+        "ttft_mean_s": 0.568,
+        "ttft_p90_s": 0.946,
+        "itl_p50_ms": 4.31
+      },
+      {
+        "conc": 2,
+        "p90_interactivity_tok_s_user": 177.94,
+        "tput_per_gpu_tok_s": 15420.9,
+        "ttft_mean_s": 0.527,
+        "ttft_p90_s": 1.052,
+        "itl_p50_ms": 4.49
+      },
+      {
+        "conc": 4,
+        "p90_interactivity_tok_s_user": 163.4,
+        "tput_per_gpu_tok_s": 19970.4,
+        "ttft_mean_s": 0.437,
+        "ttft_p90_s": 0.793,
+        "itl_p50_ms": 4.69
+      },
+      {
+        "conc": 8,
+        "p90_interactivity_tok_s_user": 111.11,
+        "tput_per_gpu_tok_s": 37342.3,
+        "ttft_mean_s": 0.679,
+        "ttft_p90_s": 1.348,
+        "itl_p50_ms": 5.91
+      },
+      {
+        "conc": 12,
+        "p90_interactivity_tok_s_user": 73.05,
+        "tput_per_gpu_tok_s": 55582.6,
+        "ttft_mean_s": 0.83,
+        "ttft_p90_s": 1.596,
+        "itl_p50_ms": 7.35
+      },
+      {
+        "conc": 16,
+        "p90_interactivity_tok_s_user": 44.07,
+        "tput_per_gpu_tok_s": 66342.0,
+        "ttft_mean_s": 1.26,
+        "ttft_p90_s": 2.807,
+        "itl_p50_ms": 10.01
+      },
+      {
+        "conc": 24,
+        "p90_interactivity_tok_s_user": 37.81,
+        "tput_per_gpu_tok_s": 101110.6,
+        "ttft_mean_s": 1.088,
+        "ttft_p90_s": 2.466,
+        "itl_p50_ms": 13.04
+      },
+      {
+        "conc": 48,
+        "p90_interactivity_tok_s_user": 24.83,
+        "tput_per_gpu_tok_s": 121521.6,
+        "ttft_mean_s": 6.758,
+        "ttft_p90_s": 14.863,
+        "itl_p50_ms": 24.24
+      }
+    ]
+  }
+}
