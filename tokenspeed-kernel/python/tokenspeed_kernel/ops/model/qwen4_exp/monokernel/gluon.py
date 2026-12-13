@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import torch
@@ -86,6 +87,47 @@ if _qwen4_exp_layer is not None:
 
     _TRAITS = {"rows": frozenset(range(1, _qwen4_exp_layer.MAX_ROWS + 1))}
 
+    # Dev profiling: with TOKENSPEED_MK_TRACE_DIR set (and --enforce-eager, so
+    # the wrappers run every step), each launch kind keeps a trace buffer
+    # (trace.py), and every TOKENSPEED_MK_TRACE_EVERY target forwards all of
+    # them are saved, right before a forward's first launch.
+    _TRACE_DIR = os.environ.get("TOKENSPEED_MK_TRACE_DIR")
+    _TRACE_EVERY = int(os.environ.get("TOKENSPEED_MK_TRACE_EVERY", "400"))
+    _TRACE = {"bufs": {}, "meta": {}, "forwards": 0, "dumps": 0}
+
+    def _trace_buf(key: str, plan: Any, device: torch.device, first: bool):
+        from tokenspeed_kernel_amd.ops.gfx950.monokernel import trace as _trace
+
+        state = _TRACE
+        if first:
+            state["forwards"] += 1
+            if state["forwards"] % _TRACE_EVERY == 0 and state["dumps"] < 20:
+                torch.cuda.synchronize()
+                path = os.path.join(
+                    _TRACE_DIR, f"trace_{os.getpid()}_{state['dumps']:02d}.pt"
+                )
+                torch.save(
+                    {
+                        "bufs": {k: v.cpu() for k, v in state["bufs"].items()},
+                        "meta": state["meta"],
+                        "tick_ns": _trace.TICK_NS,
+                    },
+                    path,
+                )
+                state["dumps"] += 1
+        buf = state["bufs"].get(key)
+        if buf is None:
+            buf = torch.zeros(
+                plan.grid,
+                int(_trace.EVENTS),
+                _qwen4_exp_layer.NUM_WARPS,
+                dtype=torch.int64,
+                device=device,
+            )
+            state["bufs"][key] = buf
+            state["meta"][key] = [(s.name, s.base, s.tasks) for s in plan.stages]
+        return buf
+
     @register_kernel(
         "monokernel",
         "qwen4_exp_delta_layer_prepare",
@@ -136,6 +178,18 @@ if _qwen4_exp_layer is not None:
         warm: torch.Tensor | None,
         **state: Any,
     ) -> None:
+        trace_buf = None
+        if _TRACE_DIR is not None:
+            rows, chain = h.shape[0], state["chain"]
+            plan = _qwen4_exp_layer.delta_plan(
+                weights.ple is not None,
+                rows,
+                chain,
+                _qwen4_exp_layer.experts_format(weights),
+            )
+            trace_buf = _trace_buf(
+                f"delta{layer_index}_r{rows}_c{chain}", plan, h.device, layer_index == 0
+            )
         _qwen4_exp_layer.launch_gluon_qwen4_exp_delta_layer_gfx950(
             h,
             h_out,
@@ -143,7 +197,7 @@ if _qwen4_exp_layer is not None:
             scratch=scratch,
             step=step,
             layer=layer_index,
-            trace_buf=None,
+            trace_buf=trace_buf,
             ple_step=None if ple is None else _qwen4_exp_layer.PleStep(**ple),
             warm=warm,
             **state,
@@ -204,6 +258,19 @@ if _qwen4_exp_layer is not None:
         layer_index: int,
         **caches: Any,
     ) -> None:
+        trace_buf = None
+        if _TRACE_DIR is not None:
+            rows, chain = h.shape[0], caches["chain"]
+            prefix = caches.get("accepted") is not None
+            plan = _qwen4_exp_layer.qsa_plan(
+                weights.final_mixer is not None,
+                rows,
+                chain,
+                _qwen4_exp_layer.experts_format(weights),
+                prefix,
+            )
+            key = f"qsa{layer_index}_r{rows}_c{chain}" + ("_prefix" if prefix else "")
+            trace_buf = _trace_buf(key, plan, h.device, False)
         _qwen4_exp_layer.launch_gluon_qwen4_exp_qsa_layer_gfx950(
             h,
             h_out,
@@ -211,6 +278,6 @@ if _qwen4_exp_layer is not None:
             scratch=scratch,
             step=step,
             layer=layer_index,
-            trace_buf=None,
+            trace_buf=trace_buf,
             **caches,
         )
