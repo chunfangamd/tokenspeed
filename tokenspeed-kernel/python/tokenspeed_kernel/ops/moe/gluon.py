@@ -1046,6 +1046,7 @@ def _validate_fp8_moe(
     topk_weights: torch.Tensor | None,
     topk_ids: torch.Tensor | None,
     do_finalize: bool,
+    alignment: int = 512,
 ) -> tuple[torch.Tensor, torch.Tensor, float | None]:
     if not do_finalize:
         raise ValueError("Gluon block-FP8 MoE does not support deferred finalization")
@@ -1129,8 +1130,10 @@ def _validate_fp8_moe(
             f"expected {expected_s13} and {expected_s2}, got "
             f"{tuple(s13.shape)} and {tuple(s2.shape)}"
         )
-    if hidden_size % 512 or intermediate_size % 512:
-        raise ValueError("hidden and intermediate sizes must be multiples of 512")
+    if hidden_size % alignment or intermediate_size % alignment:
+        raise ValueError(
+            f"hidden and intermediate sizes must be multiples of {alignment}"
+        )
     swiglu_limit = getattr(swiglu_arg, "limit", None)
     if swiglu_limit is not None and swiglu_limit <= 0:
         raise ValueError("Gluon block-FP8 MoE requires a positive SwiGLU limit")
@@ -1147,6 +1150,10 @@ if platform.is_amd:
         gluon_fp8_block_exact_mfma_moe,
         gluon_fp8_block_warp_decode_moe,
         launch_gluon_fp8_packed_moe_gfx950,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.weight_preprocess import (
+        _copy_packed_fp8_shard,
+        pack_fp8_weight_n16k32,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.weight_preprocess import (
         preprocess_gluon_fp8_packed_gfx950_moe_weights as gluon_fp8_packed_moe_weights,
@@ -1191,6 +1198,7 @@ if platform.is_amd:
             "supports_all_to_all_ep": frozenset({False}),
             "ep_size": frozenset({1, 4}),
             "ispp_alignment": frozenset({512}),
+            "hidden_alignment": frozenset({512}),
             "internal_activation_dtype": frozenset({"input"}),
             "fp8_scale_block_shape": frozenset({(_FP8_BLOCK, _FP8_BLOCK)}),
             "supports_bias": frozenset({False}),
@@ -1289,6 +1297,109 @@ if platform.is_amd:
             max_num_tokens_per_gpu=max_num_tokens_per_gpu,
             do_finalize=do_finalize,
             enable_pdl=enable_pdl,
+        )
+
+    def gluon_fp8_exact_mfma_moe_weights(plan: dict, w: torch.nn.Module) -> None:
+        """Pack block-E4M3 experts in place into N16/K32 tiles for exact MFMA
+        (``w.fp8_n16k32``), and pack the checkpoint shards loaded into them
+        later the same way.
+
+        Args:
+            plan: MoE execution plan; unused beyond the preprocessor contract.
+            w: Module containing block-scaled FP8 expert weights and inverse scales.
+        """
+        del plan
+        with torch.no_grad():
+            w.w13_weight.copy_(pack_fp8_weight_n16k32(w.w13_weight))
+            w.w2_weight.copy_(pack_fp8_weight_n16k32(w.w2_weight))
+        for weight in (w.w13_weight, w.w2_weight):
+            weight.weight_loader = functools.partial(
+                weight.weight_loader, weight_copy=_copy_packed_fp8_shard
+            )
+        w.fp8_n16k32 = True
+
+    # Experts aligned to the scale block, with a standard SwiGLU and no limit.
+    # Below gluon_fp8_block_precomputed_moe_apply, which serves the
+    # 512-aligned experts it also matches.
+    @register_kernel(
+        "moe",
+        "apply",
+        name="gluon_fp8_block_exact_mfma_moe_apply",
+        solution="gluon",
+        weight_preprocessor=gluon_fp8_exact_mfma_moe_weights,
+        capability=CapabilityRequirement(
+            vendors=frozenset({"amd"}),
+            min_arch_version=ArchVersion(9, 5),
+            max_arch_version=ArchVersion(9, 5),
+        ),
+        signatures=format_signatures("x", "dense", {torch.bfloat16}),
+        traits={
+            "weight_dtype": frozenset({"fp8"}),
+            "activation": frozenset({"silu", "swiglu"}),
+            "swiglu_form": frozenset({"standard"}),
+            "activation_clamped": frozenset({False}),
+            "routing_mode": frozenset({"precomputed_topk"}),
+            "supports_deferred_finalize": frozenset({False}),
+            "supports_ep": frozenset({False, True}),
+            "supports_all_to_all_ep": frozenset({False}),
+            "ep_size": frozenset({1, 4}),
+            "ispp_alignment": frozenset({_FP8_BLOCK}),
+            "hidden_alignment": frozenset({_FP8_BLOCK}),
+            "internal_activation_dtype": frozenset({"input"}),
+            "fp8_scale_block_shape": frozenset({(_FP8_BLOCK, _FP8_BLOCK)}),
+            "supports_bias": frozenset({False}),
+        },
+        priority=Priority.PERFORMANT,
+    )
+    def gluon_fp8_block_exact_mfma_moe_apply(
+        plan: dict,
+        x: torch.Tensor,
+        w: torch.nn.Module,
+        router_logits: torch.Tensor,
+        topk_weights: torch.Tensor | None = None,
+        topk_ids: torch.Tensor | None = None,
+        num_tokens_global: int | None = None,
+        max_num_tokens_per_gpu: int | None = None,
+        do_finalize: bool = True,
+        enable_pdl: bool = False,
+    ) -> torch.Tensor:
+        """Apply block-E4M3 experts on gfx950 exact MFMA for every batch,
+        reading the N16/K32 tiles of :func:`gluon_fp8_exact_mfma_moe_weights`.
+
+        Args:
+            plan: MoE execution plan selecting SiLU/SwiGLU activation.
+            x: Contiguous BF16 hidden states ``[tokens, hidden]``.
+            w: Module containing packed block-E4M3 experts and scales.
+            router_logits: Unused for precomputed routing.
+            topk_weights: Route weights ``[tokens, top_k]``.
+            topk_ids: Expert ids ``[tokens, top_k]``.
+            num_tokens_global: Unused EP token count.
+            max_num_tokens_per_gpu: Unused token-capacity hint.
+            do_finalize: Must be true.
+            enable_pdl: Unused launch hint.
+
+        Returns:
+            Finalized BF16 states ``[tokens, hidden]``.
+        """
+        validated_weights, validated_ids, swiglu_limit = _validate_fp8_moe(
+            plan, x, w, topk_weights, topk_ids, do_finalize, alignment=_FP8_BLOCK
+        )
+        if swiglu_limit is not None:
+            raise ValueError("Gluon exact-MFMA block-FP8 MoE applies no SwiGLU limit")
+        if x.shape[0] == 0:
+            return torch.empty_like(x)
+        num_local_experts = int(getattr(w, "num_local_experts", w.w13_weight.shape[0]))
+        return gluon_fp8_block_exact_mfma_moe(
+            x,
+            w.w13_weight,
+            w.w2_weight,
+            w.w13_weight_scale_inv,
+            w.w2_weight_scale_inv,
+            validated_ids,
+            validated_weights,
+            int(getattr(w, "ep_rank", 0)) * num_local_experts,
+            int(getattr(w, "ep_size", 1)) > 1,
+            packed_n16k32=bool(getattr(w, "fp8_n16k32", False)),
         )
 
     @register_kernel(

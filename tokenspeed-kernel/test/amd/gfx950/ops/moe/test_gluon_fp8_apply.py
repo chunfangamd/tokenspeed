@@ -141,6 +141,319 @@ def test_gluon_block_fp8_medium_batch_uses_exact_mfma(
     assert actual is sentinel
 
 
+def _block_fp8_experts(
+    generator: torch.Generator, intermediate: int, experts: int = 4, hidden: int = 512
+) -> torch.nn.Module:
+    weights = torch.nn.Module()
+    weights.w13_weight = torch.nn.Parameter(
+        torch.randn(
+            experts,
+            2 * intermediate,
+            hidden,
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=generator,
+        ).to(torch.float8_e4m3fn),
+        requires_grad=False,
+    )
+    weights.w2_weight = torch.nn.Parameter(
+        torch.randn(
+            experts,
+            hidden,
+            intermediate,
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=generator,
+        ).to(torch.float8_e4m3fn),
+        requires_grad=False,
+    )
+    weights.w13_weight_scale_inv = (
+        torch.rand(
+            experts,
+            2 * intermediate // 128,
+            hidden // 128,
+            device="cuda",
+            generator=generator,
+        )
+        * 0.002
+    )
+    weights.w2_weight_scale_inv = (
+        torch.rand(
+            experts,
+            hidden // 128,
+            intermediate // 128,
+            device="cuda",
+            generator=generator,
+        )
+        * 0.002
+    )
+    for weight in (weights.w13_weight, weights.w2_weight):
+        weight.weight_loader = lambda *args, **kwargs: None
+    weights.ep_size = 1
+    weights.activation = "silu"
+    weights.w13_input_layout = "concatenated"
+    return weights
+
+
+def _routes(
+    generator: torch.Generator, tokens: int, experts: int = 4, top_k: int = 2
+) -> tuple[torch.Tensor, torch.Tensor]:
+    topk_ids = torch.randint(
+        0,
+        experts,
+        (tokens, top_k),
+        device="cuda",
+        dtype=torch.int32,
+        generator=generator,
+    )
+    topk_weights = torch.softmax(
+        torch.randn(tokens, top_k, device="cuda", generator=generator), dim=-1
+    )
+    return topk_ids, topk_weights
+
+
+@pytest.mark.parametrize("tokens", [1, 2, 16, 64, 300])
+@pytest.mark.parametrize(
+    ("hidden", "intermediate"), [(512, 512), (512, 640), (128, 640)]
+)
+def test_gluon_block_fp8_exact_mfma_packed_matches_linear(
+    tokens: int, hidden: int, intermediate: int
+) -> None:
+    """N16/K32-packed experts give exact MFMA's row-major results bit for bit."""
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8 import (
+        gluon_fp8_block_exact_mfma_moe,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.weight_preprocess import (
+        pack_fp8_weight_n16k32,
+    )
+
+    generator = torch.Generator(device="cuda").manual_seed(29)
+    w = _block_fp8_experts(generator, intermediate, hidden=hidden)
+    x = torch.randn(
+        tokens, hidden, device="cuda", dtype=torch.bfloat16, generator=generator
+    )
+    topk_ids, topk_weights = _routes(generator, tokens)
+    scales_and_routes = (
+        w.w13_weight_scale_inv,
+        w.w2_weight_scale_inv,
+        topk_ids,
+        topk_weights,
+    )
+
+    linear = gluon_fp8_block_exact_mfma_moe(
+        x, w.w13_weight, w.w2_weight, *scales_and_routes
+    )
+    packed = gluon_fp8_block_exact_mfma_moe(
+        x,
+        pack_fp8_weight_n16k32(w.w13_weight),
+        pack_fp8_weight_n16k32(w.w2_weight),
+        *scales_and_routes,
+        packed_n16k32=True,
+    )
+    torch.testing.assert_close(packed, linear, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("tokens", [2, 16, 64, 300])
+def test_gluon_block_fp8_exact_mfma_unaligned_matches_materialized_bf16(
+    tokens: int,
+) -> None:
+    """A 640-wide intermediate keeps exact MFMA's exact BF16 arithmetic."""
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8 import (
+        gluon_fp8_block_dequantize,
+        gluon_fp8_block_exact_mfma_moe,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp16 import gluon_bf16_moe
+
+    generator = torch.Generator(device="cuda").manual_seed(31)
+    w = _block_fp8_experts(generator, 640)
+    x = torch.randn(
+        tokens, 512, device="cuda", dtype=torch.bfloat16, generator=generator
+    )
+    topk_ids, topk_weights = _routes(generator, tokens)
+
+    actual = gluon_fp8_block_exact_mfma_moe(
+        x,
+        w.w13_weight,
+        w.w2_weight,
+        w.w13_weight_scale_inv,
+        w.w2_weight_scale_inv,
+        topk_ids,
+        topk_weights,
+    )
+    expected = gluon_bf16_moe(
+        x,
+        gluon_fp8_block_dequantize(w.w13_weight, w.w13_weight_scale_inv),
+        gluon_fp8_block_dequantize(w.w2_weight, w.w2_weight_scale_inv),
+        topk_ids,
+        topk_weights,
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("tokens", [1, 16, 300])
+def test_gluon_block_fp8_exact_mfma_128_hidden_matches_torch(tokens: int) -> None:
+    """A 128-wide hidden size, one scale block, runs stage 1 on two K tiles."""
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8 import (
+        gluon_fp8_block_exact_mfma_moe,
+    )
+
+    generator = torch.Generator(device="cuda").manual_seed(53)
+    w = _block_fp8_experts(generator, 640, hidden=128)
+    x = torch.randn(
+        tokens, 128, device="cuda", dtype=torch.bfloat16, generator=generator
+    )
+    topk_ids, topk_weights = _routes(generator, tokens)
+    args = (
+        w.w13_weight,
+        w.w2_weight,
+        w.w13_weight_scale_inv,
+        w.w2_weight_scale_inv,
+        topk_ids,
+        topk_weights,
+    )
+
+    actual = gluon_fp8_block_exact_mfma_moe(x, *args)
+    expected, clamped = fp8_block_scaled_moe_routes(
+        x, *args, first_expert=0, limit=float("inf"), quantized_activations=False
+    )
+    assert not clamped
+    torch.testing.assert_close(actual.float(), expected.float(), rtol=0.08, atol=0.04)
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["linear", "packed"])
+def test_gluon_block_fp8_exact_mfma_one_token_matches_two_rows(packed: bool) -> None:
+    """One token computes what the same token computes in a batch of two:
+    stage 2 keeps FP8 weights off its BF16-only atomic path."""
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8 import (
+        gluon_fp8_block_exact_mfma_moe,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.weight_preprocess import (
+        pack_fp8_weight_n16k32,
+    )
+
+    generator = torch.Generator(device="cuda").manual_seed(47)
+    w = _block_fp8_experts(generator, 640)
+    w13, w2 = w.w13_weight, w.w2_weight
+    if packed:
+        w13, w2 = pack_fp8_weight_n16k32(w13), pack_fp8_weight_n16k32(w2)
+    x = torch.randn(1, 512, device="cuda", dtype=torch.bfloat16, generator=generator)
+    topk_ids, topk_weights = _routes(generator, 1)
+
+    def run(rows: int) -> torch.Tensor:
+        return gluon_fp8_block_exact_mfma_moe(
+            x.expand(rows, -1).contiguous(),
+            w13,
+            w2,
+            w.w13_weight_scale_inv,
+            w.w2_weight_scale_inv,
+            topk_ids.expand(rows, -1).contiguous(),
+            topk_weights.expand(rows, -1).contiguous(),
+            packed_n16k32=packed,
+        )
+
+    torch.testing.assert_close(run(1), run(2)[:1], rtol=0, atol=0)
+
+
+def test_gluon_block_fp8_exact_mfma_weights_pack_in_place() -> None:
+    """The exact-MFMA preprocessor packs the experts into N16/K32 tiles in
+    place and makes their loaders pack later shards."""
+    from tokenspeed_kernel.ops.moe.gluon import gluon_fp8_exact_mfma_moe_weights
+    from tokenspeed_kernel_amd.ops.gfx950.moe.fp8.weight_preprocess import (
+        _copy_packed_fp8_shard,
+        pack_fp8_weight_n16k32,
+    )
+
+    generator = torch.Generator(device="cuda").manual_seed(37)
+    w = _block_fp8_experts(generator, 640)
+    expected_w13 = pack_fp8_weight_n16k32(w.w13_weight)
+    expected_w2 = pack_fp8_weight_n16k32(w.w2_weight)
+
+    gluon_fp8_exact_mfma_moe_weights({"activation": "silu"}, w)
+
+    assert w.fp8_n16k32
+    assert not hasattr(w, "w13_weight_prefill_bf16")
+    assert torch.equal(w.w13_weight.view(torch.uint8), expected_w13.view(torch.uint8))
+    assert torch.equal(w.w2_weight.view(torch.uint8), expected_w2.view(torch.uint8))
+    for weight in (w.w13_weight, w.w2_weight):
+        assert weight.weight_loader.keywords["weight_copy"] is _copy_packed_fp8_shard
+
+
+@pytest.mark.parametrize("num_tokens", [1, 8, 33, 4097])
+def test_gluon_block_fp8_exact_mfma_apply_reads_packed_weights(
+    monkeypatch: pytest.MonkeyPatch, num_tokens: int
+) -> None:
+    """Every batch takes exact MFMA on the packed experts, one token included."""
+    import tokenspeed_kernel.ops.moe.gluon as gluon_moe
+
+    generator = torch.Generator(device="cuda").manual_seed(41)
+    w = _block_fp8_experts(generator, 640)
+    w.fp8_n16k32 = True
+    x = torch.randn(
+        num_tokens, 512, device="cuda", dtype=torch.bfloat16, generator=generator
+    )
+    topk_ids, topk_weights = _routes(generator, num_tokens)
+    calls = []
+
+    def fake_exact_mfma(x, *args, packed_n16k32=False, **kwargs):
+        calls.append((x.shape[0], packed_n16k32))
+        return torch.full_like(x, 3.0)
+
+    monkeypatch.setattr(gluon_moe, "gluon_fp8_block_exact_mfma_moe", fake_exact_mfma)
+    actual = gluon_moe.gluon_fp8_block_exact_mfma_moe_apply(
+        {"activation": "silu"},
+        x,
+        w,
+        torch.empty(num_tokens, 4, device="cuda"),
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+    )
+    assert calls == [(num_tokens, True)]
+    assert actual.shape == x.shape
+
+
+def test_gluon_block_fp8_exact_mfma_apply_validation() -> None:
+    """The exact-MFMA kernel needs the scale block's alignment and applies no
+    SwiGLU limit; the 512-aligned kernel keeps its own alignment."""
+    from tokenspeed_kernel.ops.moe.gluon import (
+        gluon_fp8_block_exact_mfma_moe_apply,
+        gluon_fp8_block_precomputed_moe_apply,
+    )
+
+    generator = torch.Generator(device="cuda").manual_seed(43)
+    x = torch.randn(2, 512, device="cuda", dtype=torch.bfloat16, generator=generator)
+    topk_ids, topk_weights = _routes(generator, 2)
+    routes = {"topk_weights": topk_weights, "topk_ids": topk_ids}
+    logits = torch.empty(2, 4, device="cuda")
+
+    limited = _block_fp8_experts(generator, 640)
+    limited.swiglu_arg = SimpleNamespace(alpha=1.0, limit=7.0)
+    with pytest.raises(ValueError, match="applies no SwiGLU limit"):
+        gluon_fp8_block_exact_mfma_moe_apply(
+            {"activation": "swiglu"}, x, limited, logits, **routes
+        )
+
+    misaligned = _block_fp8_experts(generator, 640)
+    misaligned.w13_weight = torch.nn.Parameter(
+        misaligned.w13_weight[:, :1200].contiguous(), requires_grad=False
+    )
+    misaligned.w2_weight = torch.nn.Parameter(
+        misaligned.w2_weight[:, :, :600].contiguous(), requires_grad=False
+    )
+    with pytest.raises(ValueError, match="multiples of 128"):
+        gluon_fp8_block_exact_mfma_moe_apply(
+            {"activation": "silu"}, x, misaligned, logits, **routes
+        )
+
+    with pytest.raises(ValueError, match="multiples of 512"):
+        gluon_fp8_block_precomputed_moe_apply(
+            {"activation": "silu"},
+            x,
+            _block_fp8_experts(generator, 640),
+            logits,
+            **routes,
+        )
+
+
 @pytest.mark.parametrize("num_tokens", [1, 8, 32, 64])
 @pytest.mark.parametrize("packed_weights", [False, True], ids=["linear", "packed"])
 def test_gluon_block_fp8_decode_matches_torch(
